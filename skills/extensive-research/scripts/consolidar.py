@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
-"""Consolida os brutos de uma rodada, mede novidade e aplica vereditos.
+"""
+Consolidates raw data from a round, measures novelty, and applies verdicts.
 
-Dois subcomandos, ambos sobre a pasta do tema (<dir>):
+Two subcommands, both operating on the theme directory (<dir>):
 
-  python3 consolidar.py juntar  --dir <dir> --rodada N --modo relatorio|censo [--lote 8]
-      Lê <dir>/brutos/r<N>-*.json, deduplica contra candidatos.json (rodadas
-      anteriores incluídas), dá id estável aos itens novos, atualiza
-      estado.json (urls/chaves vistas, novidade da rodada) e imprime em stdout
-      um JSON curto: {total, novos, novidade, lotes: [[ids], ...]}.
-      Só itens novos ou alterados nesta rodada entram nos lotes de verificação.
-      --ja-vistos <arquivo> [--ja-vistos-modo marcar|excluir]: itens que batem com a lista de
-      já vistos ganham ja_visto; em "excluir" não vão para a verificação nem para o final.
+  python3 consolidar.py juntar --dir <dir> --rodada N --modo relatorio|censo [--lote 8]
+      Reads <dir>/brutos/r<N>-*.json, deduplicates against candidatos.json
+      (including previous rounds), assigns stable IDs to new items, updates
+      estado.json (previously seen URLs/keys and round novelty), and prints
+      a short JSON to stdout: {total, novos, novidade, lotes: [[ids], ...]}.
+      Only new or modified items in this round are included in verification
+      batches.
+      --ja-vistos <arquivo> [--ja-vistos-modo marcar|excluir]: items matching
+      the already-seen list are marked with ja_visto; in "excluir" mode,
+      they are excluded from verification and from the final output.
 
   python3 consolidar.py aplicar --dir <dir> --modo relatorio|censo
-      Lê <dir>/verificacao/*.json e grava o veredito em cada candidato.
-      Escreve claims.json (relatório) ou linhas.json (censo) com os itens não
-      refutados (refutados vão para descartados.json) e imprime um resumo.
+      Reads <dir>/verificacao/*.json and records the verdict for each candidate.
+      Writes claims.json (report mode) or linhas.json (census mode) with items
+      that have not been refuted (refuted items go to descartados.json) and
+      prints a summary.
 
-Novidade: no relatório, fração das URLs de fonte desta rodada nunca vistas antes;
-no censo, fração das chaves de entidade desta rodada nunca vistas antes.
+Novelty: in report mode, the fraction of source URLs in this round that have
+never been seen before; in census mode, the fraction of entity keys in this
+round that have never been seen before.
 """
 import argparse
 import glob
@@ -88,9 +93,10 @@ def mesclar_fontes(destino, novas):
 
 
 def agrupar_em_lotes(itens, tamanho):
-    """Põe itens prováveis duplicatas (fonte em comum ou texto parecido) no mesmo lote,
-    para o verificador poder marcar `duplicata_de`. Dedup semântico é do verificador;
-    aqui só se decide a vizinhança."""
+    """Group likely duplicate items (shared source or similar text) into the same batch,
+    so the verifier can mark them with `duplicata_de`. Semantic deduplication is
+    handled by the verifier; this step only determines which items are grouped
+    together."""
     pai = list(range(len(itens)))
 
     def raiz(i):
@@ -108,7 +114,7 @@ def agrupar_em_lotes(itens, tamanho):
         grupos.setdefault(raiz(i), []).append(itens[i]["id"])
     lotes, atual = [], []
     for g in sorted(grupos.values(), key=len, reverse=True):
-        while len(g) > tamanho:  # grupo maior que o lote: fatia
+        while len(g) > tamanho:  # group larger than the batch size: split into chunks
             lotes.append(g[:tamanho])
             g = g[tamanho:]
         if len(atual) + len(g) > tamanho:
@@ -121,7 +127,7 @@ def agrupar_em_lotes(itens, tamanho):
 
 
 def parecidos(a, b):
-    """Mesma vizinhança: fonte em comum ou Jaccard de tokens >= 0.3."""
+    """Same neighborhood: shared source or token Jaccard similarity >= 0.3."""
     ua = {norm_url(f.get("url")) for f in a.get("fontes", []) if f.get("url")}
     ub = {norm_url(f.get("url")) for f in b.get("fontes", []) if f.get("url")}
     ta, tb = tokens(a.get("afirmacao") or a.get("nome")), tokens(b.get("afirmacao") or b.get("nome"))
@@ -129,12 +135,14 @@ def parecidos(a, b):
 
 
 def ler_ja_vistos(caminho):
-    """Lista de itens já vistos: uma linha = um token (URL, ID numérico ou chave/nome de entidade).
+    """List of previously seen items: one token per line (URL, numeric ID, or entity key/name).
 
-    Seções opcionais (`## URLS`, `## IDS`, `## CHAVES`) classificam as linhas. Sem
-    cabeçalho, linhas com esquema ou domínio viram URL, linhas só com dígitos viram
-    ID e o resto vira chave. Sob `## CHAVES` tudo é chave (ex.: `node.js`). Um ID bate
-    com um número de 6+ dígitos no caminho da URL de uma fonte (não na query string).
+    Optional sections (`## URLS`, `## IDS`, `## CHAVES`) classify the lines. Without
+    a header, lines containing a URL scheme or domain are treated as URLs, lines
+    containing only digits are treated as IDs, and everything else is treated
+    as a key. Under `## CHAVES`, all entries are treated as keys (e.g., `node.js`).
+    An ID matches a sequence of 6 or more digits in a source URL path (not in
+    the query string).
     """
     urls, ids, pares = set(), set(), set()
     secao = None
@@ -153,7 +161,7 @@ def ler_ja_vistos(caminho):
         elif secao == "IDS" or (secao is None and t.isdigit()):
             ids.add(t)
         else:
-            pares.add(norm(t))  # secao == "CHAVES" ou texto livre
+            pares.add(norm(t))  # section == "CHAVES" or free text
     return urls, ids, pares
 
 
@@ -168,18 +176,18 @@ def bate_ja_visto(item, urls, ids, pares):
 
 
 def juntar(a):
-    """Idempotente por rodada: rodar de novo a mesma rodada dá o mesmo resultado.
-    Novidade e lotes dependem só das rodadas anteriores (estado.vistos_por_rodada)
-    e do campo tocado_em de cada candidato."""
+    """Idempotent per round: rerunning the same round produces the same result.
+    Novelty and batches depend only on previous rounds (estado.vistos_por_rodada)
+    and the touched_em field of each candidate."""
     d, N = a.dir, a.rodada
     cand_path = os.path.join(d, "candidatos.json")
     est_path = os.path.join(d, "estado.json")
     candidatos = ler(cand_path, [])
     estado = ler(est_path, {"rodadas": []})
     vpr = estado.setdefault("vistos_por_rodada", {})
-    if not vpr and estado.get("urls_vistas"):  # formato antigo: tudo era da rodada 1
+    if not vpr and estado.get("urls_vistas"):  # Legacy format: everything belonged to round 1
         vpr["1"] = {"urls": estado["urls_vistas"], "chaves": estado.get("chaves_vistas", [])}
-    for c in candidatos:  # formato antigo: sem tocado_em
+    for c in candidatos:  # Legacy format: missing the tocado_em field
         c.setdefault("tocado_em", [c.get("rodada", 1)])
     urls_antes = set()
     for r, v in vpr.items():
@@ -198,7 +206,7 @@ def juntar(a):
     for arq in arquivos:
         try:
             bruto = json.load(open(arq, encoding="utf-8"))
-        except Exception as e:  # arquivo corrompido não derruba a rodada
+        except Exception as e:  # A corrupted file does not abort the round
             invalidos.append(f"{os.path.basename(arq)}: {e}")
             continue
         if not isinstance(bruto, dict) or not isinstance(bruto.get("itens"), list):
@@ -246,7 +254,7 @@ def juntar(a):
                         campos[ck] = cv
                         changed_fields = True
             if (len(alvo["fontes"]) > n_antes or changed_fields) and N not in alvo["tocado_em"]:
-                alvo["tocado_em"].append(N)  # fonte nova: verificar de novo nesta rodada
+                alvo["tocado_em"].append(N)  # New source: verify again in this round
 
     ja_vistos = 0
     if a.ja_vistos:
@@ -256,7 +264,7 @@ def juntar(a):
                 c["ja_visto"] = a.ja_vistos_modo
                 ja_vistos += 1
     tocados = [c for c in candidatos if N in c["tocado_em"] and c.get("ja_visto") != "excluir"]
-    # vizinhos de rodadas anteriores: o verificador compara e marca duplicata_de
+    # Neighbors from previous rounds: the verifier compares them and marks duplicata_de
     antigos = [c for c in candidatos if N not in c["tocado_em"]]
     for c in tocados:
         viz = [o["id"] for o in antigos if parecidos(c, o)][:5]
@@ -293,7 +301,7 @@ def csv_text(value):
 
 
 def escrever_csv(caminho, linhas):
-    """linhas.csv para Excel (utf-8 com BOM), ordenado por pontuação."""
+    """Export lines.csv for Excel (UTF-8 with BOM), sorted by score."""
     import csv
     colunas = []
     for c in linhas:
@@ -314,7 +322,7 @@ def escrever_csv(caminho, linhas):
 
 
 def resumir_canais(d, candidatos):
-    """Rendimento por domínio (itens e status) + canais declarados pelos buscadores nos brutos."""
+    """Yield by domain (items and status) + channels reported by search engines in the raw data."""
     por_dom = {}
     for c in candidatos:
         fontes = c.get("fontes") or []
@@ -344,7 +352,7 @@ def aplicar(a):
     d = a.dir
     cand_path = os.path.join(d, "candidatos.json")
     candidatos = ler(cand_path, [])
-    for c in candidatos:  # idempotente: o veredito sai sempre dos arquivos
+    for c in candidatos:  # Idempotent: the verdict is always derived from the files
         c.pop("veredito", None)
         c.pop("pontuacao", None)
         c.pop("pontuacao_motivo", None)
@@ -364,7 +372,7 @@ def aplicar(a):
             vereditos = ler(arq, {})["vereditos"]
             if not isinstance(vereditos, list):
                 raise ValueError("expected a vereditos array")
-        except Exception as e:  # arquivo corrompido: seus itens ficam nao_verificada
+        except Exception as e:  # Corrupted file: its items are marked as nao_verificada
             invalidos.append(f"{nome_arq}: {e}")
             continue
         round_number, adversarial, _ = ordem_arquivo(arq)
@@ -380,15 +388,15 @@ def aplicar(a):
             if round_number < max(c.get("tocado_em") or [c.get("rodada", 1)]):
                 continue  # A later round changed the item; its own verifier must review it.
             if adversarial:
-                # adversarial: só mexe no status (rebaixa) e guarda o que achou à parte;
-                # nota, fonte_primaria e flags do verificador ficam intactos
+                # Adversarial: only modifies the status (downgrades it) and stores its findings separately;
+                # nota, fonte_primaria, and verifier flags remain unchanged.
                 ver = c.setdefault("veredito", {"status": "nao_verificada"})
                 ver.setdefault("adversarial", []).append(
                     {"status": v.get("status"), "nota": v.get("nota"),
                      "fonte_nao_verificada": v.get("fonte_primaria"), "por": nome_arq})
                 novo, atual = v.get("status"), ver.get("status")
                 if a.modo == "censo" and novo == "refutada":
-                    # censo: na dúvida, a linha fica; só o verificador remove linhas
+                    # Census: when in doubt, keep the row; only the verifier can remove rows.
                     ver["contestada"] = v.get("nota")
                     novo = "plausivel"
                 if atual in ordem and novo in ordem and ordem.index(novo) > ordem.index(atual):
@@ -402,7 +410,7 @@ def aplicar(a):
             dup = v.get("duplicata_de")
             if isinstance(dup, str) and dup in por_id and dup != c["id"]:
                 c["veredito"]["duplicata_de"] = dup
-            if isinstance(v.get("campos"), dict):  # censo: correções do verificador
+            if isinstance(v.get("campos"), dict):  # Census: verifier corrections
                 campos = c.setdefault("campos", {})
                 for ck, cv in v["campos"].items():
                     if cv not in (None, "", []):
@@ -414,13 +422,13 @@ def aplicar(a):
         c.setdefault("veredito", {"status": "nao_verificada"})
         if c.get("ja_visto") == "excluir":
             c["veredito"]["status"] = "ja_visto"
-    # duplicatas marcadas pelo verificador: fontes e origens vão para o item canônico
+    # Duplicates identified by the verifier: sources and origins are transferred to the canonical item.
     for c in candidatos:
         alvo_id = (c.get("veredito") or {}).get("duplicata_de")
         alvo = por_id.get(alvo_id)
         visitados = {c["id"]}
         while alvo is not None and (alvo.get("veredito") or {}).get("duplicata_de") in por_id \
-                and alvo["id"] not in visitados:  # cadeia a→b→c, sem ciclo
+                and alvo["id"] not in visitados:  # Chain a→b→c, with no cycles
             visitados.add(alvo["id"])
             alvo = por_id[alvo["veredito"]["duplicata_de"]]
         if alvo is None or alvo["id"] in visitados:
@@ -474,7 +482,7 @@ def main():
     if a.cmd == "juntar" and (a.lote < 1 or a.rodada < 1):
         p.error("--rodada and --lote must be positive integers")
     if not os.path.isdir(a.dir):
-        sys.exit(f"pasta não existe: {a.dir}")
+        sys.exit(f"folder does not exist: {a.dir}")
     juntar(a) if a.cmd == "juntar" else aplicar(a)
 
 

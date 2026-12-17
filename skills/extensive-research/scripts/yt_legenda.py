@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Baixa a legenda de um vídeo do YouTube e imprime texto limpo com timestamps.
+"""Downloads the subtitles of a YouTube video and prints clean text with timestamps.
 
-Uso:
-    python3 yt_legenda.py <url-ou-id> [--saida arquivo.txt] [--max-chars N]
-    python3 yt_legenda.py --buscar "consulta" [--n 5]
+Usage:
+    python3 yt_legenda.py <url-or-id> [--saida file.txt] [--max-chars N]
+    python3 yt_legenda.py --buscar "query" [--n 5]
 
-Saída (stdout ou --saida): cabeçalho com título, canal, data, duração, idioma
-da legenda e capítulos, depois linhas "[mm:ss] texto" agrupadas em blocos de ~30 s.
+Output (stdout or --saida): header containing title, channel, date, duration,
+subtitle language, and chapters, followed by lines in the format "[mm:ss] text",
+grouped into blocks of approximately 30 seconds.
 
-Pede UMA língua por vez (a original do vídeo, depois en, depois pt): pedir
-várias de uma vez dispara HTTP 429. Se nenhuma legenda vier, imprime só os
-metadados e a linha "SEM_TRANSCRICAO: <motivo>"; quem chamou cita o vídeo pelo
-título/descrição/capítulos e marca o item como sem transcrição.
+Requests ONE language at a time (the video's original language, then en, then pt):
+requesting multiple languages at once triggers HTTP 429. If no subtitles are
+available, prints only the metadata and the line "SEM_TRANSCRICAO: <reason>";
+the caller references the video using its title/description/chapters and marks
+the item as having no transcript.
 """
 import argparse
 import glob
@@ -55,7 +57,7 @@ def ts(seg):
 
 
 def vtt_para_blocos(caminho, janela=30):
-    """Converte VTT (inclusive auto-legenda 'rolante') em blocos [ts] texto sem repetição."""
+    """Converts VTT (including rolling auto-generated captions) into non-repeating [ts] text blocks."""
     texto = open(caminho, encoding="utf-8").read()
     cues = re.findall(r"(\d+):(\d+):(\d+)\.\d+ --> [^\n]*\n(.*?)(?:\n\n|\Z)", texto, re.S)
     vistos, blocos, atual_ini, atual = set(), [], None, []
@@ -80,7 +82,7 @@ def vtt_para_blocos(caminho, janela=30):
 def legenda(url, saida, max_chars, idiomas):
     meta_r = run(["--skip-download", "--dump-json", url])
     if meta_r.returncode != 0:
-        message = f"SEM_TRANSCRICAO: metadados falharam: {meta_r.stderr.strip()[-300:]}"
+        message = f"SEM_TRANSCRICAO: metadata failed: {meta_r.stderr.strip()[-300:]}"
         if saida:
             os.makedirs(os.path.dirname(os.path.abspath(saida)), exist_ok=True)
             with open(saida, "w", encoding="utf-8") as output:
@@ -100,7 +102,7 @@ def legenda(url, saida, max_chars, idiomas):
 
     original = (meta.get("language") or "").split("-")[0]
     linguas = [l for l in dict.fromkeys([original, *idiomas]) if l]
-    blocos, lingua_ok, motivo = [], None, "nenhuma legenda disponível"
+    blocos, lingua_ok, motivo = [], None, "no subtitles available"
     with tempfile.TemporaryDirectory() as tmp:
         for i, lingua in enumerate(linguas):
             if i:
@@ -113,12 +115,12 @@ def legenda(url, saida, max_chars, idiomas):
                 blocos, lingua_ok = vtt_para_blocos(arquivos[0]), lingua
                 break
             if "429" in r.stderr:
-                motivo = "HTTP 429 (YouTube limitou); não insista"
+                motivo = "HTTP 429 (YouTube rate-limited); do not retry"
                 break
     cab.append(f"LEGENDA: {lingua_ok or '-'}")
     corpo = "\n".join(blocos)
     if max_chars and len(corpo) > max_chars:
-        corpo = corpo[:max_chars] + f"\n[... cortado em {max_chars} caracteres]"
+        corpo = corpo[:max_chars] + f"\n[... truncated at {max_chars} characters]"
     out = "\n".join(cab) + "\n\n" + (corpo if blocos else f"SEM_TRANSCRICAO: {motivo}") + "\n"
     if saida:
         os.makedirs(os.path.dirname(os.path.abspath(saida)), exist_ok=True)
@@ -143,7 +145,7 @@ def main():
         alvo = a.alvo if a.alvo.startswith("http") else f"https://www.youtube.com/watch?v={a.alvo}"
         legenda(alvo, a.saida, a.max_chars, [s.strip() for s in a.idiomas.split(",") if s.strip()])
     else:
-        p.error("informe <url> ou --buscar")
+        p.error("Provide <url> or --buscar")
 
 
 if __name__ == "__main__":
